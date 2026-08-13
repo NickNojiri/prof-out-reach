@@ -14,6 +14,8 @@ library.
 ## What it does
 
 ```
+ingest   your resume and papers        -> facts, awaiting review
+facts    you approve the facts once
 import   CSV of contacts               -> Pending
 draft    one model call per contact    -> Drafted     (automatable)
 review   you read the drafts
@@ -41,7 +43,15 @@ python3 -m venv .venv
 cp .env.example .env
 $EDITOR .env          # SENDER_BIO matters more than anything else here
 
-# 4. go
+# 4. optional but recommended: ground the drafts in your real documents
+mkdir -p profile/papers
+cp ~/Documents/resume.pdf profile/
+cp ~/Documents/my-paper.pdf profile/papers/
+.venv/bin/python outreach.py ingest
+.venv/bin/python outreach.py facts            # read them
+.venv/bin/python outreach.py facts --approve all
+
+# 5. go
 .venv/bin/python outreach.py init
 .venv/bin/python outreach.py import professors.example.csv
 .venv/bin/python outreach.py draft
@@ -68,19 +78,130 @@ case-insensitively, so re-importing a longer list is safe.
 
 ### SENDER_BIO
 
-This is the whole grounding mechanism. The model is instructed to use **only**
-the facts in `SENDER_BIO` and to invent nothing else. If your bio does not
-mention a paper, the draft cannot cite one. Keep it short, concrete and true:
-three or four sentences covering who you are, what you have actually built or
-studied, what you want, and when you are free.
+The model is instructed to use **only** facts it has been given and to invent
+nothing else. `SENDER_BIO` is the floor: three or four short, concrete, true
+sentences covering who you are, what you have actually built or studied, what
+you want, and when you are free. It is included in every draft. If you never
+run `ingest`, it is the only thing the model knows about you, and a draft
+cannot cite a paper the bio does not mention.
+
+## Grounding drafts in your resume and papers
+
+`ingest` reads your real documents so drafts can cite what you have actually
+done, instead of paraphrasing four sentences of bio at forty professors.
+
+```bash
+mkdir -p profile/papers
+cp resume.pdf profile/
+cp my-paper.pdf profile/papers/
+outreach.py ingest                     # distil into facts
+outreach.py facts                      # read every one of them
+outreach.py facts --approve all        # or --approve 3,4,7
+```
+
+`.txt`, `.md`, `.docx` and `.pdf` are read. `ingest` walks subdirectories and
+guesses each document's kind from its path (`resume`/`cv`, `paper`/`preprint`/
+`thesis`/`arxiv`, otherwise `other`); `--kind` overrides the guess.
+
+### Why documents are distilled instead of pasted in
+
+A resume is around 600 words and a paper is 8,000. `OLLAMA_NUM_CTX` defaults to
+2048 tokens, so a single paper does not fit, let alone three plus a resume. Even
+if it fit, a 3B model handed 30,000 words of context writes worse cold emails,
+not better.
+
+So the documents are read once, offline, and reduced to a list of short atomic
+claims with provenance:
+
+```
+[resume]
+  (x)    3  Holds an MSc in Computer Science from Example University, 2026
+          source: resume.pdf#1
+[paper]
+  (x)    7  Authored a paper introducing a sparse attention benchmark suite
+          source: papers/my-paper.pdf#2
+  ( )    8  The benchmark reduces memory use by 40 percent on LongBench
+          source: papers/my-paper.pdf#4
+```
+
+At draft time, only the handful of facts relevant to *that* professor's
+`research_topic` are put in the prompt, chosen by content-word overlap. That is
+lexical retrieval, not embeddings, on purpose: it is deterministic, instant,
+needs no second model resident in RAM, and at a few dozen facts it is hard to
+beat. A bad pick costs one slightly less relevant sentence, not a fabrication.
+`FACTS_PER_DRAFT` (default 6) bounds the prompt; at least one resume fact is
+always kept so the model knows who is writing.
+
+### Facts are reviewed once, before they can be used
+
+New facts land **unapproved** and unapproved facts are never put in a prompt.
+This is the one gate worth its friction: distillation is itself a model call, so
+a fact list is exactly where a hallucination would enter the system and then
+appear, confidently, in every email you send. Reading forty short lines once is
+cheaper than catching a fabricated job title in draft thirty.
+
+`ingest --yes` approves as it goes if you would rather not. `facts --reject` and
+`facts --delete` take ids or `all`, and re-running `ingest` never duplicates a
+fact it already stored.
+
+### The professor's papers, not just yours
+
+`--owner` attaches facts to a contact instead of to you:
+
+```bash
+outreach.py ingest profile/kowalski/ --owner m.kowalski@example.edu --kind paper
+```
+
+Those facts go into a separate `RECIPIENT FACTS` block, and the prompt is
+explicit that this is the professor's own work and must never be claimed as the
+sender's. This is usually the higher-value half: a first sentence about the
+specific thing they published is what makes a cold email not read like a
+mailshot. It is entirely manual and local, though. Nothing is fetched from
+arXiv or anywhere else.
+
+### PDFs and the two-dependency rule
+
+There is no pip PDF library here, because the constraint is two dependencies.
+Instead:
+
+- **`pdftotext`** (from `poppler-utils`, a system package, not pip) is used when
+  it is on `PATH`. This is the good path. `apt install poppler-utils` or
+  `brew install poppler`.
+- Otherwise a **built-in extractor** inflates the content streams with `zlib`
+  and pulls out the text-showing operators. It handles ordinary PDFs from LaTeX
+  and Word. It does not resolve font encodings, so CID-keyed documents come out
+  as noise.
+- Output that fails a **sanity check** (letter ratio, presence of common words)
+  is discarded rather than fed to the model, and `ingest` tells you which file
+  and what to do about it. A scanned PDF has no text layer at all; OCR it or
+  save the content as `.txt`.
+
+`.docx` needs no fallback: it is a zip of XML, and `zipfile` is stdlib.
+
+### The grounding check
+
+With facts in play, each draft gets a second model call that asks which concrete
+claims in the paragraph the facts do not support. Any unsupported claim rejects
+the draft and triggers the retry, with the claim recorded in `notes`.
+
+This is the only validator whose failure mode is reputational rather than
+cosmetic. A stray em dash is embarrassing; a fabricated citation sent to the one
+person who would immediately know it is fabricated is not recoverable. It costs
+one extra call per draft. It fails open if the check itself errors, because a
+human still reads every draft before `send`. `GROUNDING_CHECK=0` disables it.
+
+`profile/` is gitignored. Your resume does not belong in the repository, and
+neither do the facts derived from it, which live in the gitignored database.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `init` | Create `professors.db` (WAL mode) and report unset config. |
+| `ingest [path] [--owner] [--kind] [--replace] [--yes]` | Distil a resume and papers into reviewable facts. |
+| `facts [--owner] [--approve] [--reject] [--delete]` | List facts, or approve/reject/delete by id or `all`. |
 | `import <csv>` | Load contacts as Pending, skipping duplicate addresses. |
-| `draft [--limit N]` | One model call per Pending row. Validates, retries once, stores as Drafted. |
+| `draft [--limit N]` | One model call per Pending row, plus a grounding check. Validates, retries once, stores as Drafted. |
 | `review [--id N]` | Print drafts for a human read. |
 | `send [--limit N] [--id N]` | Send Drafted mail. Manual, rate limited, capped. |
 | `skip <id\|email> [--reason]` | Close a contact without sending. |
@@ -105,6 +226,17 @@ present in the real environment win over the file, which is what makes
 | `SENDER_EMAIL` | *(empty)* | Your address. Falls back to `SMTP_USER`. |
 | `SENDER_BIO` | *(empty)* | The only facts the model may use. See above. |
 | `SENDER_SIGNATURE` | *(empty)* | Extra signature lines under your name. `\n` splits lines. |
+
+### Documents
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PROFILE_DIR` | `profile` | Where `ingest` looks when given no path. Gitignored. |
+| `INGEST_CHUNK_CHARS` | `3000` | Document characters per distillation call. Chunk plus prompt must fit `INGEST_NUM_CTX`. |
+| `INGEST_NUM_CTX` | `4096` | Context used during `ingest` only. Ingest needs more room than drafting; it runs once, so the extra RAM is temporary. |
+| `FACTS_PER_DRAFT` | `6` | Your facts allowed into one draft prompt. |
+| `RECIPIENT_FACTS_PER_DRAFT` | `3` | The professor's facts allowed into one draft prompt. |
+| `GROUNDING_CHECK` | `1` | Second pass per draft checking for claims the facts do not support. |
 
 ### Model
 
@@ -183,6 +315,13 @@ Roughly: a 40-contact `draft` run takes a coffee break on the 3b model and is
 still comfortably inside a nightly cron window. Because `OLLAMA_KEEP_ALIVE=0s`,
 the model is unloaded when the run ends and the RAM comes back.
 
+Two things cost extra calls. `GROUNDING_CHECK` adds one call per draft, so
+budget roughly double the per-draft figure above. `ingest` is one call per
+~3000 characters, which is a handful for a resume and a few dozen for a paper,
+but it runs once rather than per contact, and `INGEST_NUM_CTX=4096` makes it
+briefly heavier on RAM than drafting. Ingest a long paper on the 3b model and
+go make the coffee.
+
 If drafts keep getting rejected, look at the reason printed for each attempt
 before reaching for a bigger model. "body too short" usually means the bio is
 too thin to write 35 words from.
@@ -226,9 +365,9 @@ email anyway.
 
 **Every draft is validated before it can be sent.** Body between 35 and 100
 words, no bracket placeholders (`[Your Name]`, `{{x}}`, `<Name>`), no em dashes,
-no exclamation marks, no model-written greeting or sign-off. A failing draft is
-retried once; if it fails again the row stays Pending with the reason in
-`notes`. Nothing broken gets queued.
+no exclamation marks, no model-written greeting or sign-off, and then the
+grounding check above. A failing draft is retried once; if it fails again the
+row stays Pending with the reason in `notes`. Nothing broken gets queued.
 
 **Quoted history is stripped before classification.** Lines starting with `>`,
 and everything from `On ... wrote:`, `-----Original Message`, `From: ...@`,
@@ -303,11 +442,13 @@ outreach.py              everything
 requirements.txt         ollama, icalendar
 .env.example             copy to .env
 professors.example.csv   the CSV shape
-.gitignore               .env, *.db, *.db-wal, *.db-shm, agent.log
+.gitignore               .env, *.db, *.db-wal, *.db-shm, agent.log, profile/
+profile/                 your resume and papers, created by you, never committed
 ```
 
-`.env`, the database and `agent.log` are gitignored. Do not commit them: the
-database holds other people's email addresses and the contents of their replies.
+`.env`, the database, `agent.log` and `profile/` are gitignored. Do not commit
+them: the database holds other people's email addresses and the contents of
+their replies, and `profile/` holds your CV.
 
 ## Database
 
@@ -317,6 +458,10 @@ database holds other people's email addresses and the contents of their replies.
 
 Status is one of `Pending`, `Drafted`, `Sent`, `Replied`, `Scheduled`, `Closed`.
 Intent is one of `Positive`, `Soft No`, `Hard No`, `OOO`, `Question`, `Unknown`.
+
+`facts`: `id`, `owner` (`self` or a contact email), `kind` (`resume`, `paper`,
+`other`), `text`, `source`, `approved`, `created_at`, with `UNIQUE(owner, text)`
+so re-ingesting is idempotent.
 
 `seen_messages(message_id PRIMARY KEY, seen_at)` is the inbound dedupe log.
 

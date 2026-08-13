@@ -22,17 +22,22 @@ import argparse
 import csv
 import email
 import email.utils
+import html
 import imaplib
 import json
 import os
 import random
 import re
+import shutil
 import smtplib
 import sqlite3
 import ssl
+import subprocess
 import sys
 import textwrap
 import time
+import zipfile
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from email.header import decode_header, make_header
 from email.mime.application import MIMEApplication
@@ -63,6 +68,13 @@ DEFAULTS = {
     "SENDER_EMAIL": "",
     "SENDER_BIO": "",
     "SENDER_SIGNATURE": "",
+    # --- documents ---------------------------------------------------------
+    "PROFILE_DIR": "profile",
+    "INGEST_CHUNK_CHARS": "3000",
+    "INGEST_NUM_CTX": "4096",
+    "FACTS_PER_DRAFT": "6",
+    "RECIPIENT_FACTS_PER_DRAFT": "3",
+    "GROUNDING_CHECK": "1",
     # --- smtp --------------------------------------------------------------
     "SMTP_HOST": "smtp.gmail.com",
     "SMTP_PORT": "587",
@@ -179,8 +191,22 @@ CREATE TABLE IF NOT EXISTS seen_messages (
     seen_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Atomic claims distilled from a resume or a paper. 'owner' is 'self' for the
+-- sender's own documents, or a contact email for a professor's papers.
+CREATE TABLE IF NOT EXISTS facts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner      TEXT NOT NULL DEFAULT 'self' COLLATE NOCASE,
+    kind       TEXT NOT NULL DEFAULT 'other',
+    text       TEXT NOT NULL,
+    source     TEXT NOT NULL DEFAULT '',
+    approved   INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(owner, text) ON CONFLICT IGNORE
+);
+
 CREATE INDEX IF NOT EXISTS idx_professors_status     ON professors(status);
 CREATE INDEX IF NOT EXISTS idx_professors_message_id ON professors(message_id);
+CREATE INDEX IF NOT EXISTS idx_facts_owner           ON facts(owner, approved);
 """
 
 
@@ -330,7 +356,7 @@ def strip_quoted(body: str) -> str:
 # ollama
 # --------------------------------------------------------------------------
 
-def ollama_chat(system: str, user: str) -> str:
+def ollama_chat(system: str, user: str, num_ctx: int | None = None) -> str:
     """One JSON-mode chat call. Imported lazily so the module loads without it."""
     import ollama  # noqa: PLC0415 - keeps `import outreach` usable offline
 
@@ -345,10 +371,466 @@ def ollama_chat(system: str, user: str) -> str:
         keep_alive=env("OLLAMA_KEEP_ALIVE"),
         options={
             "temperature": float(env("OLLAMA_TEMPERATURE") or 0),
-            "num_ctx": env_int("OLLAMA_NUM_CTX"),
+            "num_ctx": num_ctx or env_int("OLLAMA_NUM_CTX"),
         },
     )
     return (resp.get("message") or {}).get("content", "") or ""
+
+
+# --------------------------------------------------------------------------
+# phase 0: documents -> facts
+#
+# A resume plus a few papers is far more text than a 3B model can hold in
+# context, so nothing is stuffed into the draft prompt directly. Documents are
+# distilled once, offline, into a list of short atomic claims with provenance.
+# Drafting then selects the handful of claims relevant to one professor.
+# --------------------------------------------------------------------------
+
+DOC_SUFFIXES = (".txt", ".md", ".markdown", ".rst", ".docx", ".pdf")
+
+
+def read_document(path: str) -> str:
+    """Plain text out of a resume or a paper. Stdlib plus optional pdftotext."""
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix == ".docx":
+        return docx_to_text(path)
+    if suffix == ".pdf":
+        return pdf_to_text(path)
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def docx_to_text(path: str) -> str:
+    """A .docx is a zip of XML. zipfile is stdlib, so this needs no dependency."""
+    with zipfile.ZipFile(path) as archive:
+        xml = archive.read("word/document.xml").decode("utf-8", "replace")
+    xml = re.sub(r"<w:(?:p|br)\b[^>]*/?>", "\n", xml)
+    xml = re.sub(r"</w:p>", "\n", xml)
+    xml = re.sub(r"<w:tab\b[^>]*/>", "\t", xml)
+    return html.unescape(re.sub(r"<[^>]+>", "", xml)).strip()
+
+
+def pdf_to_text(path: str) -> str:
+    """pdftotext when poppler is installed, otherwise a stdlib extractor.
+
+    poppler-utils is a system package, not a pip dependency, so using it keeps
+    the two-dependency rule. The fallback handles ordinary text PDFs and gives
+    up loudly on scanned or exotically encoded ones rather than feeding the
+    model line noise.
+    """
+    text = pdftotext_binary(path)
+    if looks_like_text(text):
+        return text
+    fallback = pdf_to_text_stdlib(path)
+    if looks_like_text(fallback):
+        if not text:
+            log(f"  {os.path.basename(path)}: parsed without poppler, "
+                f"install poppler-utils if the facts look wrong")
+        return fallback
+    log(f"  {os.path.basename(path)}: no readable text. If it is a scan, OCR it; "
+        f"otherwise install poppler-utils or save the document as .txt")
+    return ""
+
+
+def pdftotext_binary(path: str) -> str:
+    exe = shutil.which("pdftotext")
+    if not exe:
+        return ""
+    try:
+        done = subprocess.run([exe, "-layout", "-enc", "UTF-8", path, "-"],
+                              capture_output=True, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"  pdftotext failed ({exc}), using the built-in parser")
+        return ""
+    return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else ""
+
+
+PDF_TEXT_OP = re.compile(rb"(?:Td|TD|T\*|ET|Tj|TJ)(?=[\s/\[\]<>()]|$)")
+
+
+def pdf_to_text_stdlib(path: str) -> str:
+    """Inflate the content streams and pull out the text-showing operators.
+
+    Good enough for PDFs produced by LaTeX or Word. It does not resolve font
+    encodings, so CID-keyed documents come out as noise; looks_like_text()
+    catches that upstream.
+    """
+    with open(path, "rb") as fh:
+        data = fh.read()
+    out: list[str] = []
+    for match in re.finditer(rb"stream\r?\n", data):
+        start = match.end()
+        end = data.find(b"endstream", start)
+        if end == -1:
+            continue
+        raw = data[start:end]
+        for wbits in (15, -15):
+            try:
+                out.append(decode_content_stream(zlib.decompress(raw, wbits)))
+                break
+            except zlib.error:
+                continue
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(p for p in out if p.strip()))
+
+
+def decode_content_stream(content: bytes) -> str:
+    parts: list[str] = []
+    i, size = 0, len(content)
+    while i < size:
+        char = content[i]
+        if char == 0x28:                                   # ( literal string
+            raw, i = read_pdf_literal(content, i)
+            parts.append(pdf_bytes_to_str(raw))
+            continue
+        if char == 0x3C and content[i + 1:i + 2] != b"<":  # < hex string
+            end = content.find(b">", i)
+            if end == -1:
+                break
+            digits = re.sub(rb"\s", b"", content[i + 1:end])
+            parts.append(pdf_hex_to_str(digits))
+            i = end + 1
+            continue
+        op = PDF_TEXT_OP.match(content, i)
+        if op:
+            parts.append("\n" if op.group() in (b"Td", b"TD", b"T*", b"ET") else " ")
+            i = op.end()
+            continue
+        i += 1
+    return re.sub(r"[ \t]{2,}", " ", "".join(parts))
+
+
+PDF_ESCAPES = {0x6E: b"\n", 0x72: b"\r", 0x74: b"\t", 0x62: b"\b",
+               0x66: b"\f", 0x28: b"(", 0x29: b")", 0x5C: b"\\"}
+
+
+def read_pdf_literal(data: bytes, i: int) -> tuple[bytes, int]:
+    """Read a (...) string starting at i. Handles escapes and nested parens."""
+    i += 1
+    depth = 1
+    out = bytearray()
+    while i < len(data):
+        char = data[i]
+        if char == 0x5C:                                   # backslash
+            nxt = data[i + 1] if i + 1 < len(data) else 0
+            if nxt in PDF_ESCAPES:
+                out += PDF_ESCAPES[nxt]
+                i += 2
+                continue
+            octal = re.match(rb"[0-7]{1,3}", data[i + 1:i + 4])
+            if octal:
+                out.append(int(octal.group(), 8) & 0xFF)
+                i += 1 + len(octal.group())
+                continue
+            i += 2                                          # escaped newline
+            continue
+        if char == 0x28:
+            depth += 1
+        elif char == 0x29:
+            depth -= 1
+            if depth == 0:
+                return bytes(out), i + 1
+        out.append(char)
+        i += 1
+    return bytes(out), i
+
+
+def pdf_bytes_to_str(raw: bytes) -> str:
+    if raw[:2] in (b"\xfe\xff", b"\xff\xfe"):
+        return raw.decode("utf-16", "replace")
+    return raw.decode("latin-1", "replace")
+
+
+def pdf_hex_to_str(digits: bytes) -> str:
+    if len(digits) % 2:
+        digits += b"0"
+    try:
+        raw = bytes.fromhex(digits.decode("ascii"))
+    except (ValueError, UnicodeDecodeError):
+        return ""
+    return pdf_bytes_to_str(raw)
+
+
+COMMON_WORDS = ("the", "and", "of", "to", "in", "for", "with", "we", "is", "on")
+
+
+def looks_like_text(text: str) -> bool:
+    """Reject extractor output that is really font noise."""
+    if not text or len(text) < 60:
+        return False
+    letters = sum(ch.isalpha() for ch in text)
+    if letters / len(text) < 0.45:
+        return False
+    low = text.lower()
+    return sum(1 for w in COMMON_WORDS if f" {w} " in low) >= 3
+
+
+def chunk_text(text: str, size: int | None = None) -> list[str]:
+    """Split on blank lines and pack into chunks that fit the ingest context."""
+    size = size or env_int("INGEST_CHUNK_CHARS")
+    chunks: list[str] = []
+    current = ""
+    for block in re.split(r"\n\s*\n", text):
+        block = block.strip()
+        if not block:
+            continue
+        if len(block) > size:                     # a single huge paragraph
+            for start in range(0, len(block), size):
+                chunks.append(block[start:start + size])
+            continue
+        if len(current) + len(block) + 2 > size:
+            if current:
+                chunks.append(current)
+            current = block
+        else:
+            current = f"{current}\n\n{block}" if current else block
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+DISTILL_SYSTEM = """You extract atomic facts about a person from an excerpt of \
+their document.
+
+Return ONLY a JSON object: {{"facts": ["...", "..."]}}
+
+Each fact must be:
+- One sentence, 25 words or fewer, written in the third person about the person.
+- Stated or directly implied by the excerpt. Copy names, titles, dates, venues \
+and numbers exactly as written. Invent nothing.
+- Self-contained. Someone who has not read the excerpt must understand it. Never \
+write "this paper", "the above", "the role" or "they" without saying who or what.
+- Concrete: degrees, employers, roles, dates, publications, methods, tools, \
+measured results. Skip objectives, summaries, hobbies, references, page numbers, \
+postal addresses and phone numbers.
+- Free of praise words.
+
+Return at most 8 facts. If the excerpt contains no usable fact, return \
+{{"facts": []}}.
+
+{hint}"""
+
+DISTILL_HINTS = {
+    "resume": "This excerpt is from a resume or CV. Prefer facts of the form: "
+              "holds <degree> from <institution>, <year>; worked as <role> at "
+              "<employer> from <dates>; built <thing> using <tools>.",
+    "paper": "This excerpt is from a research paper the person wrote. Prefer "
+             "facts of the form: authored a paper titled <title>; the work "
+             "introduces <method>; the method achieves <result> on <benchmark>. "
+             "Attribute the work to the person, not to 'the authors'.",
+    "other": "Prefer verifiable facts over description.",
+}
+
+
+def distill_facts(chunk: str, kind: str) -> list[str]:
+    """One model call per chunk. Returns a list of short claims."""
+    system = DISTILL_SYSTEM.format(hint=DISTILL_HINTS.get(kind, DISTILL_HINTS["other"]))
+    raw = ollama_chat(system, f"Excerpt:\n\n{chunk}", num_ctx=env_int("INGEST_NUM_CTX"))
+    items = extract_json(raw).get("facts", [])
+    if not isinstance(items, list):
+        return []
+    facts = []
+    for item in items:
+        text = strip_think(str(item)).strip().strip("-• ")
+        if 3 <= word_count(text) <= 40 and not has_placeholder(text):
+            facts.append(re.sub(r"\s+", " ", text))
+    return facts
+
+
+def guess_kind(path: str) -> str:
+    low = path.lower()
+    if re.search(r"resume|\bcv\b", low):
+        return "resume"
+    if re.search(r"paper|publication|preprint|arxiv|thesis", low):
+        return "paper"
+    return "other"
+
+
+def find_documents(root: str) -> list[str]:
+    if os.path.isfile(root):
+        return [root]
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for name in sorted(filenames):
+            if name.startswith(".") or name.startswith("~$"):
+                continue
+            if os.path.splitext(name)[1].lower() in DOC_SUFFIXES:
+                found.append(os.path.join(dirpath, name))
+    return found
+
+
+def cmd_ingest(args: argparse.Namespace) -> int:
+    conn = db_connect()
+    db_init(conn)
+    root = args.path or env("PROFILE_DIR")
+    if not os.path.exists(root):
+        log(f"ingest: {root} does not exist. Put your resume and papers there, "
+            f"or pass a path.")
+        return 1
+    owner = (args.owner or "self").strip().lower()
+    if owner != "self" and not conn.execute(
+            "SELECT 1 FROM professors WHERE email = ? COLLATE NOCASE", (owner,)).fetchone():
+        log(f"ingest: no contact with email {owner}, import them first")
+        return 1
+
+    docs = find_documents(root)
+    if not docs:
+        log(f"ingest: no {', '.join(DOC_SUFFIXES)} files under {root}")
+        return 1
+    if args.replace:
+        conn.execute("DELETE FROM facts WHERE owner = ?", (owner,))
+        conn.commit()
+
+    total = 0
+    for path in docs:
+        kind = args.kind or guess_kind(path)
+        rel = os.path.relpath(path, root if os.path.isdir(root) else os.path.dirname(root))
+        log(f"ingest: {rel} ({kind})")
+        try:
+            text = read_document(path)
+        except (OSError, zipfile.BadZipFile, KeyError) as exc:
+            log(f"  unreadable: {exc}")
+            continue
+        if not text.strip():
+            continue
+        chunks = chunk_text(text)
+        kept = 0
+        for index, chunk in enumerate(chunks, 1):
+            try:
+                facts = distill_facts(chunk, kind)
+            except Exception as exc:  # noqa: BLE001 - ollama down or timing out
+                log(f"  chunk {index}/{len(chunks)}: model call failed: {exc}")
+                continue
+            for fact in facts:
+                cur = conn.execute(
+                    "INSERT INTO facts(owner, kind, text, source, approved) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (owner, kind, fact, f"{rel}#{index}", 1 if args.yes else 0))
+                kept += cur.rowcount          # 0 when the UNIQUE clause ignored it
+        conn.commit()
+        total += kept
+        log(f"  {kept} new fact(s) from {len(chunks)} chunk(s)")
+
+    pending = conn.execute(
+        "SELECT COUNT(*) FROM facts WHERE owner = ? AND approved = 0", (owner,)).fetchone()[0]
+    log(f"ingest: {total} new fact(s) for {owner}")
+    if pending:
+        log(f"ingest: {pending} awaiting review. Run `facts` to read them, then "
+            f"`facts --approve all`. Unapproved facts are never used in a draft.")
+    return 0
+
+
+def cmd_facts(args: argparse.Namespace) -> int:
+    conn = db_connect()
+    db_init(conn)
+    owner = (args.owner or "self").strip().lower()
+
+    if args.approve or args.reject or args.delete:
+        return apply_fact_edits(conn, args, owner)
+
+    rows = conn.execute(
+        "SELECT * FROM facts WHERE owner = ? ORDER BY kind, id", (owner,)).fetchall()
+    if not rows:
+        log(f"facts: nothing stored for {owner}. Run `ingest` first.")
+        return 0
+    kind = None
+    for row in rows:
+        if row["kind"] != kind:
+            kind = row["kind"]
+            print(f"\n[{kind}]")
+        mark = "x" if row["approved"] else " "
+        print(f"  ({mark}) {row['id']:>4}  {row['text']}")
+        print(f"          source: {row['source']}")
+    approved = sum(1 for r in rows if r["approved"])
+    print(f"\n{approved}/{len(rows)} approved for {owner}. "
+          f"(x) means usable in a draft.")
+    print("Approve with `facts --approve all` or `facts --approve 3,4,7`.")
+    return 0
+
+
+def apply_fact_edits(conn: sqlite3.Connection, args: argparse.Namespace,
+                     owner: str) -> int:
+    for spec, sql, label in (
+        (args.approve, "UPDATE facts SET approved = 1", "approved"),
+        (args.reject, "UPDATE facts SET approved = 0", "rejected"),
+        (args.delete, "DELETE FROM facts", "deleted"),
+    ):
+        if not spec:
+            continue
+        if spec.strip().lower() == "all":
+            cur = conn.execute(f"{sql} WHERE owner = ?", (owner,))
+        else:
+            ids = [int(x) for x in re.findall(r"\d+", spec)]
+            if not ids:
+                log(f"facts: could not read any id from {spec!r}")
+                return 1
+            marks = ",".join("?" * len(ids))
+            cur = conn.execute(f"{sql} WHERE owner = ? AND id IN ({marks})",
+                               (owner, *ids))
+        conn.commit()
+        log(f"facts: {cur.rowcount} {label}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# fact selection
+# --------------------------------------------------------------------------
+
+STOPWORDS = frozenset("""
+a an and are as at be by for from has have how in into is it its of on or that
+the their there these this to was were what when which who will with your you
+research study studies work works using use used based towards toward via
+""".split())
+
+
+def terms(text: str) -> set[str]:
+    """Content words, crudely singularised so 'networks' matches 'network'."""
+    out = set()
+    for word in re.findall(r"[a-z0-9]+", (text or "").lower()):
+        if len(word) < 3 or word in STOPWORDS:
+            continue
+        if len(word) > 4 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        out.add(word)
+    return out
+
+
+def score_fact(topic_terms: set[str], fact: str) -> float:
+    """Overlap with the professor's topic, damped by fact length."""
+    fact_terms = terms(fact)
+    if not fact_terms or not topic_terms:
+        return 0.0
+    return len(topic_terms & fact_terms) / (len(fact_terms) ** 0.5)
+
+
+def select_facts(conn: sqlite3.Connection, topic: str, owner: str = "self",
+                 limit: int | None = None) -> list[sqlite3.Row]:
+    """The few approved facts worth spending prompt budget on for one contact.
+
+    Lexical overlap, not embeddings: deterministic, instant, no second model in
+    RAM. At a few dozen facts it is hard to beat, and a wrong pick costs one
+    slightly less relevant sentence rather than a hallucination.
+    """
+    limit = limit if limit is not None else env_int("FACTS_PER_DRAFT")
+    rows = conn.execute(
+        "SELECT * FROM facts WHERE owner = ? AND approved = 1 ORDER BY id",
+        (owner,)).fetchall()
+    if not rows or limit <= 0:
+        return []
+    topic_terms = terms(topic)
+    ranked = sorted(rows, key=lambda r: (-score_fact(topic_terms, r["text"]), r["id"]))
+    chosen = ranked[:limit]
+    # Always keep some grounding in who the sender actually is, even when the
+    # topic happens to match only their publications.
+    if owner == "self" and not any(r["kind"] == "resume" for r in chosen):
+        resume = next((r for r in ranked if r["kind"] == "resume"), None)
+        if resume and chosen:
+            chosen[-1] = resume
+    return sorted(chosen, key=lambda r: r["id"])
+
+
+def fact_lines(rows: list[sqlite3.Row]) -> str:
+    return "\n".join(f"- {r['text']}" for r in rows)
 
 
 # --------------------------------------------------------------------------
@@ -364,7 +846,11 @@ Return ONLY a JSON object with exactly two string keys:
 Rules for "body":
 - Reference the professor's research topic specifically in the first two sentences.
 - Use ONLY facts from the SENDER FACTS below. Invent nothing else: no papers, no \
-courses, no dates, no institutions, no shared acquaintances that are not listed.
+courses, no dates, no institutions, no shared acquaintances that are not listed. \
+Pick the two or three sender facts closest to the professor's topic and leave the \
+rest out. A short email that uses three facts beats a long one that uses all of them.
+- Anything under RECIPIENT FACTS is the professor's own work. You may refer to it \
+as theirs. Never claim it as the sender's.
 - Between 45 and 90 words.
 - End with one concrete ask for a 15-minute call.
 - Plain sentences. No em dashes. No exclamation marks. No flattery, no words like \
@@ -379,6 +865,9 @@ Rules for "subject":
 
 SENDER FACTS:
 {bio}
+{sender_facts}
+RECIPIENT FACTS:
+{recipient_facts}
 """
 
 DRAFT_USER = """Professor name: {name}
@@ -387,9 +876,18 @@ Research topic: {topic}
 Write the JSON object now."""
 
 
-def build_draft_prompt(name: str, topic: str, bio: str) -> tuple[str, str]:
-    return DRAFT_SYSTEM.format(bio=bio.strip() or "(none provided)"), \
-        DRAFT_USER.format(name=name, topic=topic or "their research")
+def build_draft_prompt(name: str, topic: str, bio: str,
+                       sender_facts: list | None = None,
+                       recipient_facts: list | None = None) -> tuple[str, str]:
+    sender = fact_lines(sender_facts or [])
+    recipient = fact_lines(recipient_facts or [])
+    system = DRAFT_SYSTEM.format(
+        bio=bio.strip() or ("" if sender else "(none provided)"),
+        sender_facts=sender + "\n" if sender else "",
+        recipient_facts=recipient if recipient else
+        "(none provided, refer to the research topic only)",
+    )
+    return system, DRAFT_USER.format(name=name, topic=topic or "their research")
 
 
 def validate_draft(subject: str, body: str) -> tuple[bool, str]:
@@ -438,9 +936,54 @@ def assemble_email(prof_name: str, paragraph: str) -> str:
     ])
 
 
-def draft_one(name: str, topic: str) -> tuple[str | None, str | None, str]:
+GROUNDING_SYSTEM = """You check a paragraph against a list of permitted facts.
+
+Return ONLY: {"unsupported": ["...", "..."]}
+
+List every concrete claim the paragraph makes about the writer or the reader \
+that the facts do not support: names, numbers, dates, institutions, job titles, \
+publications, awards, courses, tools, shared acquaintances, prior meetings.
+
+Ignore opinions, interest in a topic, requests for a call, offers of \
+availability, and general statements about the field. Those need no support.
+
+If every concrete claim is supported, return {"unsupported": []}."""
+
+
+def check_grounding(paragraph: str, facts: list[str]) -> tuple[bool, str]:
+    """Second pass: does the draft assert anything the facts do not support?
+
+    This is the only validator whose failure mode is reputational rather than
+    cosmetic, so it gets its own model call. It fails open: if the check itself
+    errors the draft still stands, because a human reads every draft before
+    `send` anyway.
+    """
+    if not env_bool("GROUNDING_CHECK") or not facts:
+        return True, ""
+    listed = "\n".join(f"- {f}" for f in facts)
+    try:
+        raw = ollama_chat(GROUNDING_SYSTEM,
+                          f"FACTS:\n{listed}\n\nPARAGRAPH:\n{paragraph}")
+    except Exception as exc:  # noqa: BLE001 - ollama down or timing out
+        log(f"  grounding check skipped ({exc})")
+        return True, ""
+    claims = extract_json(raw).get("unsupported", [])
+    if not isinstance(claims, list):
+        return True, ""
+    claims = [str(c).strip() for c in claims if str(c).strip()][:3]
+    if claims:
+        return False, "unsupported claim: " + "; ".join(claims)
+    return True, ""
+
+
+def draft_one(name: str, topic: str, sender_facts: list | None = None,
+              recipient_facts: list | None = None) -> tuple[str | None, str | None, str]:
     """Return (subject, assembled_body, reason). Retries once on a bad draft."""
-    system, user = build_draft_prompt(name, topic, env("SENDER_BIO"))
+    system, user = build_draft_prompt(name, topic, env("SENDER_BIO"),
+                                      sender_facts, recipient_facts)
+    permitted = [env("SENDER_BIO").strip()] if env("SENDER_BIO").strip() else []
+    permitted += [r["text"] for r in (sender_facts or [])]
+    permitted += [r["text"] for r in (recipient_facts or [])]
     reason = "no attempt"
     for attempt in (1, 2):
         try:
@@ -453,6 +996,8 @@ def draft_one(name: str, topic: str) -> tuple[str | None, str | None, str]:
         subject = strip_think(str(obj.get("subject", ""))).strip()
         paragraph = strip_think(str(obj.get("body", ""))).strip()
         ok, reason = validate_draft(subject, paragraph)
+        if ok:
+            ok, reason = check_grounding(paragraph, permitted)
         if ok:
             return subject, assemble_email(name, paragraph), ""
         log(f"  attempt {attempt} rejected: {reason}")
@@ -470,13 +1015,27 @@ def cmd_draft(args: argparse.Namespace) -> int:
     if not rows:
         log("draft: nothing Pending")
         return 0
-    if not env("SENDER_BIO").strip():
-        log("draft: SENDER_BIO is empty, the model has no facts to work from")
+    approved = conn.execute(
+        "SELECT COUNT(*) FROM facts WHERE owner = 'self' AND approved = 1").fetchone()[0]
+    if not env("SENDER_BIO").strip() and not approved:
+        log("draft: no SENDER_BIO and no approved facts, the model has nothing "
+            "to work from. Set SENDER_BIO or run `ingest`.")
+    unapproved = conn.execute(
+        "SELECT COUNT(*) FROM facts WHERE owner = 'self' AND approved = 0").fetchone()[0]
+    if unapproved:
+        log(f"draft: {unapproved} fact(s) still unapproved and unused, "
+            f"see `facts --approve all`")
 
     drafted = failed = 0
     for row in rows:
         log(f"draft: {row['name']} <{row['email']}>")
-        subject, body, reason = draft_one(row["name"], row["research_topic"])
+        mine = select_facts(conn, row["research_topic"], "self")
+        theirs = select_facts(conn, row["research_topic"], row["email"],
+                              env_int("RECIPIENT_FACTS_PER_DRAFT"))
+        if mine or theirs:
+            log(f"  facts: {len(mine)} sender, {len(theirs)} recipient")
+        subject, body, reason = draft_one(row["name"], row["research_topic"],
+                                          mine, theirs)
         if not subject:
             # Leave the row Pending. A broken draft is never worth sending.
             failed += 1
@@ -1131,6 +1690,14 @@ def cmd_stats(args: argparse.Namespace) -> int:
     print(f"{'sent':<12} {sent}")
     print(f"{'replied':<12} {replied} ({rate:.0f}% of sent)")
 
+    facts = conn.execute(
+        "SELECT owner, SUM(approved) a, COUNT(*) c FROM facts GROUP BY owner "
+        "ORDER BY owner = 'self' DESC, owner").fetchall()
+    if facts:
+        print("facts")
+        for row in facts:
+            print(f"  {row['owner']:<28} {row['a'] or 0}/{row['c']} approved")
+
     intents = conn.execute(
         "SELECT last_intent i, COUNT(*) c FROM professors "
         "WHERE last_intent IS NOT NULL GROUP BY i ORDER BY c DESC").fetchall()
@@ -1171,6 +1738,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_import = sub.add_parser("import", help="load contacts from a CSV")
     p_import.add_argument("csv_path", help="CSV with name,email,research_topic")
     p_import.set_defaults(func=cmd_import)
+
+    p_ingest = sub.add_parser("ingest", help="distill a resume and papers into facts")
+    p_ingest.add_argument("path", nargs="?", help="file or directory (default: PROFILE_DIR)")
+    p_ingest.add_argument("--owner", help="'self' (default) or a contact email, "
+                                          "for that professor's own papers")
+    p_ingest.add_argument("--kind", choices=("resume", "paper", "other"),
+                          help="override the kind guessed from the filename")
+    p_ingest.add_argument("--replace", action="store_true",
+                          help="drop this owner's existing facts first")
+    p_ingest.add_argument("--yes", action="store_true",
+                          help="approve the extracted facts without review")
+    p_ingest.set_defaults(func=cmd_ingest)
+
+    p_facts = sub.add_parser("facts", help="review the facts drafts may use")
+    p_facts.add_argument("--owner", help="'self' (default) or a contact email")
+    p_facts.add_argument("--approve", help="'all' or a list of ids, e.g. 3,4,7")
+    p_facts.add_argument("--reject", help="'all' or a list of ids")
+    p_facts.add_argument("--delete", help="'all' or a list of ids")
+    p_facts.set_defaults(func=cmd_facts)
 
     p_draft = sub.add_parser("draft", help="write drafts for Pending contacts")
     p_draft.add_argument("--limit", type=int, default=50, help="max rows (default: 50)")
