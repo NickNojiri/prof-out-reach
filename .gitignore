@@ -1,0 +1,16 @@
+.env
+*.db
+*.db-wal
+*.db-shm
+agent.log
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# local scratch
+professors.csv
+*.ics

@@ -1,0 +1,3 @@
+# Exactly two dependencies. Everything else is the Python standard library.
+ollama>=0.3.0
+icalendar>=5.0.0
