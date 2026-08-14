@@ -1,0 +1,22 @@
+.env
+*.db
+*.db-wal
+*.db-shm
+agent.log
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# your resume and papers, and anything derived from them.
+# profile/* rather than profile/ so the .gitkeep negation below is reachable:
+# git does not descend into an excluded directory.
+profile/*
+!profile/.gitkeep
+
+# local scratch
+professors.csv
+*.ics
