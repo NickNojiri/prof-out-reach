@@ -56,6 +56,16 @@ INTENTS = ("Positive", "Soft No", "Hard No", "OOO", "Question", "Unknown")
 OPT_OUT_LINE = (
     "If now is not a good time, no reply is needed and I will not follow up."
 )
+# Used instead when follow-ups are switched on. Promising silence and then
+# sending a reminder makes the first email a lie, so the promise has to change
+# with the behaviour. followup() refuses to write to anyone who got the line
+# above, whatever the current setting says.
+OPT_OUT_LINE_FOLLOWUP = (
+    "If now is not a good time, no reply is needed."
+)
+
+# A hard ceiling, not a preference. FOLLOWUP_MAX can lower it, never raise it.
+FOLLOWUP_CEILING = 1
 
 DEFAULTS = {
     "DB_PATH": DEFAULT_DB,
@@ -96,6 +106,11 @@ DEFAULTS = {
     "DRY_RUN": "0",
     "REQUIRE_APPROVAL": "1",
     "APPROVAL_LOG": "approvals/approvals.jsonl",
+    # --- replies and follow-up ---------------------------------------------
+    "FOLLOWUP_ENABLED": "0",
+    "FOLLOWUP_MAX": "1",
+    "FOLLOWUP_AFTER_DAYS": "9",
+    "FOLLOWUP_WINDOW_DAYS": "21",
     # --- meetings ----------------------------------------------------------
     "MEETING_HOURS": "10,11,13,14,15",
     "MEETING_LEAD_DAYS": "3",
@@ -222,8 +237,24 @@ def db_connect(path: str | None = None) -> sqlite3.Connection:
     return conn
 
 
+# Added after the first release. ALTER TABLE keeps existing databases working
+# rather than asking anyone to rebuild one that holds real reply history.
+EXTRA_COLUMNS = {
+    "reply_subject":  "TEXT",
+    "reply_body":     "TEXT",
+    "reply_kind":     "TEXT",
+    "followup_count": "INTEGER NOT NULL DEFAULT 0",
+    "followup_at":    "TEXT",
+    "candidate_id":   "INTEGER",
+}
+
+
 def db_init(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    have = {row[1] for row in conn.execute("PRAGMA table_info(professors)")}
+    for name, decl in EXTRA_COLUMNS.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE professors ADD COLUMN {name} {decl}")
     conn.commit()
 
 
@@ -945,12 +976,16 @@ def signature_block() -> str:
     return "\n".join(lines)
 
 
+def opt_out_line() -> str:
+    return OPT_OUT_LINE_FOLLOWUP if env_bool("FOLLOWUP_ENABLED") else OPT_OUT_LINE
+
+
 def assemble_email(prof_name: str, paragraph: str) -> str:
     """Greeting, opt-out and signature are template text, never model output."""
     return "\n\n".join([
         f"Dear Professor {last_name(prof_name)},",
         paragraph.strip(),
-        OPT_OUT_LINE,
+        opt_out_line(),
         signature_block(),
     ])
 
@@ -1139,56 +1174,72 @@ def approved_hashes() -> set[str]:
     return live
 
 
-def is_approved(row: sqlite3.Row) -> bool:
+def pending_text(row: sqlite3.Row, replies: bool = False) -> tuple[str, str]:
+    """The subject and body awaiting approval, cold draft or reply."""
+    if replies:
+        return (row["reply_subject"] or ""), (row["reply_body"] or "")
+    return (row["draft_subject"] or ""), (row["draft_body"] or "")
+
+
+def is_approved(row: sqlite3.Row, replies: bool = False) -> bool:
     if not env_bool("REQUIRE_APPROVAL"):
         return True
-    digest = approval_hash(row["email"], row["draft_subject"], row["draft_body"])
-    return digest in approved_hashes()
+    subject, body = pending_text(row, replies)
+    return approval_hash(row["email"], subject, body) in approved_hashes()
+
+
+def awaiting_rows(conn: sqlite3.Connection, replies: bool,
+                  only_id: int | None = None) -> list[sqlite3.Row]:
+    query = ("SELECT * FROM professors WHERE reply_body IS NOT NULL AND reply_body != ''"
+             if replies else "SELECT * FROM professors WHERE status = 'Drafted'")
+    params: list = []
+    if only_id:
+        query += " AND id = ?"
+        params.append(only_id)
+    return conn.execute(query + " ORDER BY id", params).fetchall()
 
 
 def cmd_approve(args: argparse.Namespace) -> int:
     conn = db_connect()
     db_init(conn)
-    query = "SELECT * FROM professors WHERE status = 'Drafted'"
-    params: list = []
-    if args.id:
-        query += " AND id = ?"
-        params.append(args.id)
-    rows = conn.execute(query + " ORDER BY id", params).fetchall()
+    replies = getattr(args, "reply", False)
+    rows = awaiting_rows(conn, replies, args.id)
     if not rows:
-        log("approve: nothing Drafted")
+        log(f"approve: nothing {'to reply to' if replies else 'Drafted'}")
         return 0
+    kind = "reply" if replies else "draft"
     if args.revoke:
         for row in rows:
+            subject, body = pending_text(row, replies)
             append_approval({
                 "action": "revoke", "id": row["id"], "email": row["email"],
-                "sha256": approval_hash(row["email"], row["draft_subject"],
-                                        row["draft_body"]),
+                "kind": kind, "sha256": approval_hash(row["email"], subject, body),
                 "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             })
             log(f"approve: revoked [{row['id']}] {row['email']}")
         return 0
 
     if not args.id and not args.all:
-        log("approve: pass --id N, or --all to approve every Drafted row. "
-            "Read them with `review` first.")
+        log(f"approve: pass --id N, or --all to approve every pending {kind}. "
+            f"Read them with `review` first.")
         return 1
     live = approved_hashes()
     done = 0
     for row in rows:
-        digest = approval_hash(row["email"], row["draft_subject"], row["draft_body"])
+        subject, body = pending_text(row, replies)
+        digest = approval_hash(row["email"], subject, body)
         if digest in live:
             log(f"approve: [{row['id']}] {row['email']} already approved")
             continue
         append_approval({
             "action": "approve", "id": row["id"], "email": row["email"],
-            "subject": row["draft_subject"], "sha256": digest,
-            "words": word_count(row["draft_body"]),
+            "kind": kind, "subject": subject, "sha256": digest,
+            "words": word_count(body),
             "by": os.environ.get("USER") or os.environ.get("USERNAME") or "",
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         })
         done += 1
-        log(f"approve: [{row['id']}] {row['email']} {digest[:12]}")
+        log(f"approve: [{row['id']}] {row['email']} {digest[:12]} ({kind})")
     log(f"approve: {done} approved, logged to {approval_log_path()}")
     return 0
 
@@ -1274,20 +1325,27 @@ def deliver(msg, to_addr: str, server=None) -> None:
             server.quit()
 
 
+def reply_outcome(row: sqlite3.Row) -> dict:
+    """State after a reply goes out. Clears the pending reply either way."""
+    fields: dict = {"reply_subject": None, "reply_body": None, "reply_kind": None}
+    kind = row["reply_kind"]
+    if kind == "followup":
+        fields["followup_count"] = (row["followup_count"] or 0) + 1
+        fields["followup_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    elif kind in ("soft_no", "referral"):
+        # We said we would stop. The row is done.
+        fields["status"] = "Closed"
+    return fields
+
+
 def cmd_send(args: argparse.Namespace) -> int:
     conn = db_connect()
     db_init(conn)
+    replies = getattr(args, "reply", False)
     cap = args.limit if args.limit is not None else env_int("MAX_SENDS_PER_RUN")
-    query = "SELECT * FROM professors WHERE status = 'Drafted'"
-    params: list = []
-    if args.id:
-        query += " AND id = ?"
-        params.append(args.id)
-    query += " ORDER BY id LIMIT ?"
-    params.append(cap)
-    rows = conn.execute(query, params).fetchall()
+    rows = awaiting_rows(conn, replies, args.id)[:cap]
     if not rows:
-        log("send: nothing Drafted")
+        log(f"send: nothing {'to reply to' if replies else 'Drafted'}")
         return 0
 
     dry = env_bool("DRY_RUN")
@@ -1301,16 +1359,17 @@ def cmd_send(args: argparse.Namespace) -> int:
     if env_bool("REQUIRE_APPROVAL"):
         live = approved_hashes()
         gated = []
+        flag = " --reply" if replies else ""
         for row in rows:
-            digest = approval_hash(row["email"], row["draft_subject"], row["draft_body"])
-            if digest in live:
+            subject, body = pending_text(row, replies)
+            if approval_hash(row["email"], subject, body) in live:
                 gated.append(row)
             else:
                 log(f"send: [{row['id']}] {row['email']} not approved, or edited "
-                    f"since approval. Run `approve --id {row['id']}`.")
+                    f"since approval. Run `approve{flag} --id {row['id']}`.")
         rows = gated
         if not rows:
-            log("send: nothing approved. `review`, then `approve --all`.")
+            log(f"send: nothing approved. `review`, then `approve{flag} --all`.")
             return 1
 
     server = None if dry else smtp_connect()
@@ -1319,15 +1378,20 @@ def cmd_send(args: argparse.Namespace) -> int:
     try:
         for i, row in enumerate(rows):
             mid = email.utils.make_msgid(domain=sender_address().split("@")[-1] or None)
-            msg = build_plain_message(row["name"], row["email"], row["draft_subject"],
-                                      row["draft_body"], mid)
+            subject, body = pending_text(row, replies)
+            msg = build_plain_message(row["name"], row["email"], subject, body, mid)
+            if replies and row["message_id"]:
+                msg["In-Reply-To"] = row["message_id"]
+                msg["References"] = row["message_id"]
             try:
                 deliver(msg, row["email"], server)
             except Exception as exc:  # noqa: BLE001 - one bad address must not stop the run
                 log(f"send: FAILED {row['email']}: {exc}")
                 touch(conn, row["id"], notes=f"send failed: {exc}")
                 continue
-            if not dry:
+            if not dry and replies:
+                touch(conn, row["id"], **reply_outcome(row))
+            elif not dry:
                 touch(conn, row["id"], status="Sent", message_id=mid,
                       sent_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
             sent += 1
@@ -1564,6 +1628,214 @@ def handle_inbound(conn: sqlite3.Connection, msg) -> bool:
 
 
 # --------------------------------------------------------------------------
+# replies and one capped follow-up
+#
+# Nothing here sends. Every one of these writes a draft to reply_subject /
+# reply_body and waits for `approve --reply` then `send --reply`, exactly like
+# a cold draft.
+# --------------------------------------------------------------------------
+
+REFERRAL_HINTS = (
+    "my colleague", "you might contact", "you should contact", "reach out to",
+    "speak to", "talk to", "better fit", "suggest you write", "cc'ing",
+    "copying", "introduce you", "recommend you contact",
+)
+
+
+def looks_like_referral(text: str) -> bool:
+    low = (text or "").lower()
+    return any(hint in low for hint in REFERRAL_HINTS)
+
+
+REPLY_SYSTEM = """You write the middle paragraph of a short reply from a \
+student to a professor who answered their cold email with a question.
+
+Return ONLY a JSON object: {{"body": "..."}}
+
+Rules:
+- Answer the professor's question directly, in the first sentence.
+- Use ONLY the facts listed below. If the facts do not answer the question, \
+say plainly that you will cover it on a call rather than inventing an answer.
+- Between 30 and 80 words.
+- No greeting, no sign-off, no signature. Those are added by the program.
+- No em dashes. No exclamation marks. No flattery.
+- Never use square brackets, angle brackets or curly braces.
+
+FACTS:
+{facts}
+
+THEIR QUESTION:
+{question}"""
+
+
+def soft_no_reply(name: str) -> str:
+    return "\n\n".join([
+        f"Dear Professor {last_name(name)},",
+        "Thank you for the reply and for taking the time. I understand, and I "
+        "will not take up more of it. If your situation changes I would still "
+        "be glad to talk.",
+        signature_block(),
+    ])
+
+
+def referral_reply(name: str) -> str:
+    return "\n\n".join([
+        f"Dear Professor {last_name(name)},",
+        "Thank you for pointing me in a better direction. If you are willing "
+        "to share their name, or to copy them on a short note, I would "
+        "appreciate it. If not, I will write to them directly and will not "
+        "trouble you again.",
+        signature_block(),
+    ])
+
+
+def followup_body(name: str, subject: str) -> str:
+    return "\n\n".join([
+        f"Dear Professor {last_name(name)},",
+        f"I wrote a little over a week ago about {subject.lower().lstrip('re: ')} "
+        f"and I know how full a term gets. If a short call is not useful, no "
+        f"reply is needed and this is the last you will hear from me.",
+        signature_block(),
+    ])
+
+
+def draft_question_reply(conn: sqlite3.Connection, row: sqlite3.Row) -> tuple[str | None, str]:
+    """Model-written answer to a question, grounded in the same fact set."""
+    mine = select_facts(conn, row["research_topic"], "self")
+    permitted = [env("SENDER_BIO").strip()] if env("SENDER_BIO").strip() else []
+    permitted += [r["text"] for r in mine]
+    if not permitted:
+        return None, "no facts to answer from, set SENDER_BIO or run ingest"
+    system = REPLY_SYSTEM.format(facts="\n".join(f"- {f}" for f in permitted),
+                                 question=(row["last_reply"] or "")[:1500])
+    reason = "no attempt"
+    for attempt in (1, 2):
+        try:
+            raw = ollama_chat(system, "Write the JSON object now.")
+        except Exception as exc:  # noqa: BLE001 - ollama down or timing out
+            return None, f"model call failed: {exc}"
+        paragraph = strip_think(str(extract_json(raw).get("body", ""))).strip()
+        words = word_count(paragraph)
+        if not 25 <= words <= 100:
+            reason = f"reply body {words} words, wanted 25 to 100"
+        elif has_placeholder(paragraph) or "—" in paragraph or "!" in paragraph:
+            reason = "reply contains a placeholder, em dash or exclamation"
+        else:
+            ok, why = check_grounding(paragraph, permitted)
+            if ok:
+                return "\n\n".join([
+                    f"Dear Professor {last_name(row['name'])},",
+                    paragraph,
+                    signature_block(),
+                ]), ""
+            reason = why
+        log(f"  attempt {attempt} rejected: {reason}")
+    return None, reason
+
+
+def cmd_reply(args: argparse.Namespace) -> int:
+    conn = db_connect()
+    db_init(conn)
+    query = ("SELECT * FROM professors WHERE status = 'Replied' "
+             "AND last_intent IS NOT NULL")
+    params: list = []
+    if args.id:
+        query += " AND id = ?"
+        params.append(args.id)
+    rows = conn.execute(query + " ORDER BY id", params).fetchall()
+    if not rows:
+        log("reply: nothing waiting on a reply")
+        return 0
+
+    drafted = 0
+    for row in rows:
+        intent = row["last_intent"]
+        referral = looks_like_referral(row["last_reply"])
+        if intent == "Hard No":
+            log(f"reply: [{row['id']}] Hard No, nothing to send. Closing.")
+            touch(conn, row["id"], status="Closed")
+            continue
+        if intent == "OOO":
+            log(f"reply: [{row['id']}] out of office, waiting rather than replying")
+            continue
+        if intent == "Positive" and not referral:
+            log(f"reply: [{row['id']}] Positive, the invite is the reply")
+            continue
+
+        log(f"reply: [{row['id']}] {row['name']} ({intent}"
+            + (", referral" if referral else "") + ")")
+        if referral:
+            body, kind, reason = referral_reply(row["name"]), "referral", ""
+        elif intent == "Question":
+            body, reason = draft_question_reply(conn, row)
+            kind = "question"
+        else:                                    # Soft No and Unknown
+            body, kind, reason = soft_no_reply(row["name"]), "soft_no", ""
+        if not body:
+            log(f"  no draft: {reason}")
+            touch(conn, row["id"], notes=f"reply draft failed: {reason}")
+            continue
+        subject = row["draft_subject"] or "your note"
+        if not subject.lower().startswith("re:"):
+            subject = f"Re: {subject}"
+        touch(conn, row["id"], reply_subject=subject, reply_body=body, reply_kind=kind)
+        drafted += 1
+        log(f"  drafted a {kind} reply, review it with `review --replies`")
+    log(f"reply: {drafted} reply draft(s). None will send without "
+        f"`approve --reply` then `send --reply`.")
+    return 0
+
+
+def followup_max() -> int:
+    return max(0, min(env_int("FOLLOWUP_MAX"), FOLLOWUP_CEILING))
+
+
+def cmd_followup(args: argparse.Namespace) -> int:
+    conn = db_connect()
+    db_init(conn)
+    if not env_bool("FOLLOWUP_ENABLED"):
+        log("followup: FOLLOWUP_ENABLED is 0, nothing to do. Read the "
+            "deliverability section before turning it on.")
+        return 0
+    cap = followup_max()
+    if cap < 1:
+        log("followup: FOLLOWUP_MAX is 0")
+        return 0
+
+    after = env_int("FOLLOWUP_AFTER_DAYS")
+    window = env_int("FOLLOWUP_WINDOW_DAYS")
+    rows = conn.execute(
+        "SELECT * FROM professors WHERE status = 'Sent' AND replied_at IS NULL"
+        " AND sent_at IS NOT NULL AND followup_count < ?"
+        " AND julianday('now') - julianday(sent_at) BETWEEN ? AND ?"
+        " ORDER BY sent_at LIMIT ?",
+        (cap, after, window, args.limit)).fetchall()
+    if not rows:
+        log(f"followup: nobody is between {after} and {window} days out "
+            f"without a reply")
+        return 0
+
+    drafted = skipped = 0
+    for row in rows:
+        # The promise made in the original email wins over the current config.
+        if OPT_OUT_LINE in (row["draft_body"] or ""):
+            log(f"followup: [{row['id']}] {row['email']} was told there would be "
+                f"no follow-up. Not writing again.")
+            skipped += 1
+            continue
+        subject = row["draft_subject"] or "my earlier note"
+        touch(conn, row["id"],
+              reply_subject=subject if subject.lower().startswith("re:") else f"Re: {subject}",
+              reply_body=followup_body(row["name"], subject),
+              reply_kind="followup")
+        drafted += 1
+        log(f"followup: [{row['id']}] {row['email']} drafted")
+    log(f"followup: {drafted} drafted, {skipped} skipped. Cap is {cap} per "
+        f"contact, enforced in code. Approve and send them like any reply.")
+    return 0
+
+
+# --------------------------------------------------------------------------
 # phase 4: invites
 # --------------------------------------------------------------------------
 
@@ -1780,30 +2052,38 @@ def cmd_import(args: argparse.Namespace) -> int:
 def cmd_review(args: argparse.Namespace) -> int:
     conn = db_connect()
     db_init(conn)
-    query = "SELECT * FROM professors WHERE status = 'Drafted'"
-    params: list = []
+    replies = getattr(args, "replies", False)
     if args.id:
-        query = "SELECT * FROM professors WHERE id = ?"
-        params = [args.id]
-    rows = conn.execute(query + " ORDER BY id", params).fetchall()
+        rows = conn.execute("SELECT * FROM professors WHERE id = ?", (args.id,)).fetchall()
+    else:
+        rows = awaiting_rows(conn, replies)
     if not rows:
-        print("Nothing to review. Run `draft` first.")
+        print("Nothing to review. Run `draft` first."
+              if not replies else "No reply drafts. Run `reply` or `followup`.")
         return 0
     for row in rows:
+        subject, body = pending_text(row, replies)
         print("=" * 72)
         print(f"[{row['id']}] {row['name']} <{row['email']}>  ({row['status']})")
         print(f"topic:   {row['research_topic']}")
-        print(f"subject: {row['draft_subject']}")
+        if replies:
+            print(f"kind:    {row['reply_kind']}  (in reply to their {row['last_intent']})")
+            if row["last_reply"]:
+                excerpt = " ".join((row["last_reply"] or "").split())[:200]
+                print(f"they said: {excerpt}")
+        print(f"subject: {subject}")
         print("-" * 72)
-        print(row["draft_body"] or "")
-        for note in draft_warnings(row["draft_subject"] or "", row["draft_body"] or ""):
+        print(body)
+        for note in draft_warnings(subject, body):
             print(f"\nnote: {note}")
         if row["notes"]:
             print(f"\nnotes: {row['notes']}")
         if env_bool("REQUIRE_APPROVAL"):
-            print(f"\napproval: {'yes' if is_approved(row) else 'not approved'}")
+            state = "yes" if is_approved(row, replies) else "not approved"
+            print(f"\napproval: {state}")
+    flag = " --reply" if replies else ""
     print("=" * 72)
-    print(f"{len(rows)} draft(s). `approve --id N` then `send`, "
+    print(f"{len(rows)} draft(s). `approve{flag} --id N` then `send{flag}`, "
           f"or `skip <id>` to drop one.")
     return 0
 
@@ -1817,10 +2097,31 @@ def cmd_skip(args: argparse.Namespace) -> int:
     if not row:
         log(f"skip: no contact matching {args.who!r}")
         return 1
-    touch(conn, row["id"], status="Closed",
-          notes=args.reason or row["notes"] or "skipped manually")
-    log(f"skip: {row['name']} <{row['email']}> is now Closed")
+    reason = args.reason or row["notes"] or "skipped manually"
+    if getattr(args, "not_accepting", False):
+        # Distinct from an ordinary close: this lab is out for the whole cycle,
+        # so advisor.py should never resurface it either.
+        reason = f"not accepting students. {args.reason or ''}".strip()
+        exclude_candidate(conn, row["email"], reason)
+    touch(conn, row["id"], status="Closed", notes=reason)
+    log(f"skip: {row['name']} <{row['email']}> is now Closed ({reason})")
     return 0
+
+
+def exclude_candidate(conn: sqlite3.Connection, address: str, reason: str) -> None:
+    """Push an outreach outcome back to the advisor pipeline, if it is in use."""
+    have = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='candidates'"
+    ).fetchone()
+    if not have:
+        return
+    cur = conn.execute(
+        "UPDATE candidates SET status = 'Excluded', blocked_reason = ?,"
+        " updated_at = datetime('now') WHERE email = ? COLLATE NOCASE",
+        (reason, address))
+    conn.commit()
+    if cur.rowcount:
+        log(f"skip: also excluded from the advisor candidate list")
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -1931,22 +2232,38 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_review = sub.add_parser("review", help="print drafts for a human read")
     p_review.add_argument("--id", type=int, help="show one contact by id")
+    p_review.add_argument("--replies", action="store_true",
+                          help="review reply and follow-up drafts instead")
     p_review.set_defaults(func=cmd_review)
 
     p_appr = sub.add_parser("approve", help="approve drafts for sending (hashed, logged)")
     p_appr.add_argument("--id", type=int, help="approve one contact by id")
-    p_appr.add_argument("--all", action="store_true", help="approve every Drafted row")
+    p_appr.add_argument("--all", action="store_true", help="approve every pending draft")
     p_appr.add_argument("--revoke", action="store_true", help="withdraw approval")
+    p_appr.add_argument("--reply", action="store_true",
+                        help="approve reply drafts rather than cold drafts")
     p_appr.set_defaults(func=cmd_approve)
 
     p_send = sub.add_parser("send", help="send Drafted mail (manual, rate limited)")
     p_send.add_argument("--limit", type=int, default=None, help="override MAX_SENDS_PER_RUN")
     p_send.add_argument("--id", type=int, help="send one contact by id")
+    p_send.add_argument("--reply", action="store_true",
+                        help="send approved replies and follow-ups")
     p_send.set_defaults(func=cmd_send)
+
+    p_rep = sub.add_parser("reply", help="draft replies to Question, Soft No and referrals")
+    p_rep.add_argument("--id", type=int)
+    p_rep.set_defaults(func=cmd_reply)
+
+    p_fup = sub.add_parser("followup", help="one capped follow-up, off by default")
+    p_fup.add_argument("--limit", type=int, default=25)
+    p_fup.set_defaults(func=cmd_followup)
 
     p_skip = sub.add_parser("skip", help="close a contact without sending")
     p_skip.add_argument("who", help="contact id or email address")
     p_skip.add_argument("--reason", help="note to store")
+    p_skip.add_argument("--not-accepting", action="store_true",
+                        help="terminal: also exclude from the advisor candidate list")
     p_skip.set_defaults(func=cmd_skip)
 
     p_poll = sub.add_parser("poll", help="read inbound mail and classify replies")

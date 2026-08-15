@@ -973,6 +973,178 @@ def cmd_exclude(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------
+# call preparation
+# --------------------------------------------------------------------------
+
+QUESTION_BANK = [
+    ("their work", [
+        "Which direction in {topic} are you most likely to push next?",
+        "What is currently the hardest part of that problem for the lab?",
+        "How much of the work is method development versus application?",
+    ]),
+    ("the lab", [
+        "How large is the group now, and how is it split between students and postdocs?",
+        "How do projects usually get assigned to a new student?",
+        "How often do you meet students one to one?",
+    ]),
+    ("admissions", [
+        "Which PhD program would I apply to in order to be able to rotate with you?",
+        "Are you expecting to take a student in the next cycle?",
+        "Is there anything in an application you weigh more heavily than the rest?",
+    ]),
+    ("outcomes", [
+        "Where have your recent students gone after the PhD?",
+        "What do the students who do well in your lab tend to have in common?",
+    ]),
+]
+
+# Deliberately not asked. Each one either puts the professor on the spot or
+# asks them to do something admissions controls, not them.
+AVOID = [
+    "Will you write to admissions for me?",
+    "Can you guarantee me a rotation or a place?",
+    "What are my chances of getting in?",
+    "Anything already answered on the lab website.",
+]
+
+
+def cmd_brief(args: argparse.Namespace) -> int:
+    """Everything known about one person, assembled for a call."""
+    conn = open_db()
+    row = None
+    if str(args.who).isdigit():
+        row = conn.execute("SELECT * FROM candidates WHERE id = ?",
+                           (int(args.who),)).fetchone()
+    if not row:
+        row = conn.execute("SELECT * FROM candidates WHERE email = ? COLLATE NOCASE",
+                           (str(args.who),)).fetchone()
+    if not row:
+        log(f"brief: no candidate matching {args.who!r}")
+        return 1
+
+    prof = conn.execute("SELECT * FROM professors WHERE email = ? COLLATE NOCASE",
+                        (row["email"] or "",)).fetchone()
+    topic = (row["topics"] or row["theme"] or "your work").split(";")[0].strip()
+
+    print("=" * 74)
+    print(f"CALL BRIEF: {row['name']}")
+    print(f"{row['institution']}")
+    if prof and prof["meeting_at"]:
+        local = datetime.fromisoformat(prof["meeting_at"]).astimezone()
+        print(f"meeting: {local:%A %d %B %Y, %H:%M %Z}")
+    if row["email"]:
+        print(f"email:   {row['email']}")
+    print("=" * 74)
+
+    works = conn.execute(
+        "SELECT * FROM works WHERE candidate_id = ? ORDER BY year DESC LIMIT 6",
+        (row["id"],)).fetchall()
+    if works:
+        print("\nTHEIR RECENT WORK")
+        for work in works:
+            role = {"first": "first author", "last": "senior author"}.get(
+                work["position"], work["position"] or "author")
+            print(f"  {work['year'] or '????'}  {work['title'][:64]}")
+            print(f"        {work['venue'][:50]}  ({role}"
+                  + (", corresponding" if work["corresponding"] else "") + ")")
+
+    grants = conn.execute(
+        "SELECT * FROM grants WHERE candidate_id = ? ORDER BY end_date DESC",
+        (row["id"],)).fetchall()
+    if grants:
+        print("\nFUNDING")
+        for grant in grants:
+            money = f"${grant['amount']:,}" if grant["amount"] else "amount unstated"
+            print(f"  {grant['core_num']}  {grant['agency']}  "
+                  f"{grant['start_date']} to {grant['end_date']}  {money}")
+            if grant["title"]:
+                print(f"        {grant['title'][:62]}")
+    else:
+        print(f"\nFUNDING\n  none found in RePORTER ({row['identity_note'] or 'not checked'})")
+
+    checks = conn.execute(
+        "SELECT * FROM evidence WHERE candidate_id = ? ORDER BY item", (row["id"],)).fetchall()
+    if checks:
+        print("\nWHAT WAS VERIFIED, AND WHERE")
+        for check in checks:
+            print(f"  {check['result']:<8} {check['item']:<22} "
+                  f"{age_days(check['checked_at'])}d ago")
+            if check["source_url"]:
+                print(f"           {check['source_url'][:58]}")
+            if check["detail"]:
+                print(f"           note: {check['detail'][:58]}")
+
+    if prof:
+        print("\nTHE THREAD")
+        print(f"  status {prof['status']}"
+              + (f", sent {prof['sent_at'][:10]}" if prof["sent_at"] else "")
+              + (f", replied {prof['replied_at'][:10]}" if prof["replied_at"] else ""))
+        if prof["last_intent"]:
+            print(f"  their last reply read as: {prof['last_intent']}")
+        if prof["last_reply"]:
+            excerpt = " ".join(prof["last_reply"].split())[:300]
+            print(f"  \"{excerpt}\"")
+
+    print("\nASK THEM")
+    for heading, questions in QUESTION_BANK:
+        print(f"  {heading}:")
+        for question in questions:
+            print(f"    - {question.format(topic=topic)}")
+    print("\nDO NOT ASK")
+    for item in AVOID:
+        print(f"    - {item}")
+
+    print("\nAFTER THE CALL, a thank-you to adapt:")
+    print("-" * 74)
+    print(thank_you_draft(row["name"], topic))
+    print("-" * 74)
+    return 0
+
+
+def thank_you_draft(name: str, topic: str) -> str:
+    _, _, last = split_name(name)
+    return "\n".join([
+        f"Dear Professor {last},",
+        "",
+        f"Thank you for the time today. The part about {topic} was the most "
+        f"useful thing I have heard while working out where to apply, and it "
+        f"changed how I am thinking about my own plan.",
+        "",
+        "[One sentence on a specific thing they said, and what you will do about it.]",
+        "",
+        "I will follow the application route you described. Thank you again.",
+        "",
+        env("SENDER_NAME") or "(set SENDER_NAME)",
+    ])
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    """Pull outreach outcomes back into the candidate list.
+
+    A lab that said no, or that is not taking students, should never come back
+    out of `discover` next time the theme is searched.
+    """
+    conn = open_db()
+    rows = conn.execute(
+        "SELECT c.id cid, c.name, p.status, p.last_intent, p.notes FROM candidates c"
+        " JOIN professors p ON p.email = c.email COLLATE NOCASE"
+        " WHERE c.status != 'Excluded'").fetchall()
+    closed = 0
+    for row in rows:
+        terminal = row["last_intent"] == "Hard No" or (
+            row["status"] == "Closed" and "not accepting" in (row["notes"] or "").lower())
+        if terminal:
+            reason = row["notes"] or f"outreach ended: {row['last_intent'] or row['status']}"
+            conn.execute("UPDATE candidates SET status='Excluded', blocked_reason=?,"
+                         " updated_at=datetime('now') WHERE id=?", (reason[:200], row["cid"]))
+            closed += 1
+            log(f"sync: excluded [{row['cid']}] {row['name']} ({reason[:50]})")
+    conn.commit()
+    log(f"sync: {closed} candidate(s) excluded from future discovery")
+    return 0
+
+
+# --------------------------------------------------------------------------
 # programs and status
 # --------------------------------------------------------------------------
 
@@ -1130,6 +1302,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_exc.add_argument("--reason")
     p_exc.set_defaults(func=cmd_exclude)
 
+    p_brief = sub.add_parser("brief", help="call brief from stored evidence")
+    p_brief.add_argument("who", help="candidate id or email address")
+    p_brief.set_defaults(func=cmd_brief)
+
+    sub.add_parser("sync", help="pull outreach outcomes back into the candidate list"
+                   ).set_defaults(func=cmd_sync)
     sub.add_parser("status", help="pipeline state").set_defaults(func=cmd_status)
     return parser
 

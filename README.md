@@ -22,6 +22,8 @@ advisor.py                       finding and verifying who to write to
   email      an address a person read off a page, never guessed
   rank       three piles, not a hundred points
   promote    Verified candidate -> the outreach table
+  brief      call prep: evidence, thread, question bank, thank-you draft
+  sync       pull outreach outcomes back, so a no never resurfaces
 
 outreach.py                      writing, approving, sending, following up
   ingest   your resume and papers        -> facts, awaiting review
@@ -33,6 +35,8 @@ outreach.py                      writing, approving, sending, following up
   send     manual, rate limited          -> Sent
   poll     read inbound, classify intent -> Replied / Closed   (automatable)
            a Positive reply also books a slot and mails an invite -> Scheduled
+  reply    draft a response to a Question, Soft No or referral
+  followup one reminder, capped in code, off by default
   stats    where everything stands
 ```
 
@@ -352,7 +356,9 @@ Set `REQUIRE_APPROVAL=0` to go back to review-then-send with no gate.
 | `review [--id N]` | Print drafts for a human read, with approval state. |
 | `approve [--id N] [--all] [--revoke]` | Record approval against a content hash, append-only. |
 | `send [--limit N] [--id N]` | Send Drafted mail. Manual, rate limited, capped. |
-| `skip <id\|email> [--reason]` | Close a contact without sending. |
+| `reply [--id N]` | Draft responses to Question, Soft No and referral replies. |
+| `followup [--limit N]` | One capped reminder, off unless `FOLLOWUP_ENABLED=1`. |
+| `skip <id\|email> [--reason] [--not-accepting]` | Close a contact. `--not-accepting` is terminal and excludes the candidate. |
 | `poll` | Read inbound mail, match it to a contact, classify the intent, invite on Positive. |
 | `run [--limit N]` | Cron entry point: `draft` then `poll`. Never sends. |
 | `stats` | Counts by status, reply rate, intent breakdown, upcoming meetings. |
@@ -425,6 +431,12 @@ present in the real environment win over the file, which is what makes
 | `SEND_DELAY_SECONDS` | `45` | Base pause between sends. |
 | `SEND_JITTER_SECONDS` | `20` | Random 0 to N seconds added to each pause. |
 | `DRY_RUN` | `0` | `1` prints each message instead of sending it, and changes no rows. |
+| `REQUIRE_APPROVAL` | `1` | `send` refuses anything not in the approval log. |
+| `APPROVAL_LOG` | `approvals/approvals.jsonl` | Append-only approval record. |
+| `FOLLOWUP_ENABLED` | `0` | Whether `followup` does anything at all. |
+| `FOLLOWUP_MAX` | `1` | Per contact. Cannot exceed `FOLLOWUP_CEILING = 1` in the source. |
+| `FOLLOWUP_AFTER_DAYS` | `9` | Earliest a reminder may be drafted. |
+| `FOLLOWUP_WINDOW_DAYS` | `21` | Latest. Past this, let it go. |
 
 ### Meetings
 
@@ -552,10 +564,54 @@ accept/decline buttons; the attachment is the fallback for everything else.
 **Mailbox reads are non-destructive.** IMAP is opened read-only and fetches use
 `BODY.PEEK[]`, so polling never marks your mail as read.
 
-## Deliverability, and why there is no follow-up sequence
+## Replies and follow-up
 
-There is deliberately no "bump" email, no three-touch sequence, no reminder
-after seven days. This is not a missing feature.
+`poll` classifies an inbound reply; `reply` drafts a response to it. Nothing is
+ever sent automatically, and every reply goes through the same approval gate as
+a cold draft.
+
+```bash
+outreach.py poll
+outreach.py reply                 # drafts responses
+outreach.py review --replies
+outreach.py approve --reply --all
+outreach.py send --reply
+```
+
+| Their reply | What `reply` does |
+| --- | --- |
+| Positive | Nothing. The calendar invite already sent by `poll` is the reply. |
+| Question | A model-written answer, grounded in the same fact set as the cold draft and put through the same grounding check. If the facts do not answer the question it says so and offers the call, rather than inventing an answer. |
+| Referral | A template asking for the name or an introduction, promising not to write again. Detected by phrasing (`my colleague`, `reach out to`) and it overrides the intent label. |
+| Soft No | A short template that thanks them and stops. No second ask. Closes the row when sent. |
+| Hard No | Nothing, and the row is closed. |
+| OOO | Nothing. Waiting is the correct behaviour. |
+
+### One follow-up, capped in code, off by default
+
+`FOLLOWUP_ENABLED=0` is the default and the recommendation. When you switch it
+on, `followup` drafts a single reminder for anyone who has not replied between
+`FOLLOWUP_AFTER_DAYS` (9) and `FOLLOWUP_WINDOW_DAYS` (21).
+
+The maximum is `FOLLOWUP_CEILING = 1`, a constant in the source. `FOLLOWUP_MAX`
+can lower it to zero; it cannot raise it. A cap that lives only in prose is not
+a cap.
+
+There is one interaction worth understanding, because the code enforces it. The
+default opt-out line reads *"no reply is needed and I will not follow up."*
+Sending a reminder after that makes the original email a lie. So:
+
+- with follow-ups **off**, drafts carry the full promise;
+- with follow-ups **on**, new drafts carry a weaker line, *"If now is not a good
+  time, no reply is needed"*, which promises nothing it will break;
+- and `followup` reads each contact's stored `draft_body`. Anyone who received
+  the stronger promise is **skipped permanently**, whatever the config says
+  today. What you promised them wins over what you configured later.
+
+## Deliverability, and why the follow-up is capped at one
+
+There is no three-touch sequence and no way to configure one. This is not a
+missing feature.
 
 - **Volume is what gets you filtered.** A new sender on a personal mailbox has
   no reputation. Sending steadily, in small batches, with real gaps, keeps you
@@ -565,11 +621,12 @@ after seven days. This is not a missing feature.
 - **Follow-ups multiply your volume by the number of touches** while adding the
   one signal spam filters weight most heavily: repeated unsolicited mail to a
   recipient who did not engage. Two follow-ups turn 40 emails into 120, most of
-  them to people who already decided.
-- **Non-reply is an answer.** The opt-out line says so explicitly: *"If now is
-  not a good time, no reply is needed and I will not follow up."* Sending a
-  follow-up after that makes the email a lie, and professors are exactly the
-  audience who will notice.
+  them to people who already decided. One turns 40 into at most 80, and only for
+  the subset who stayed silent.
+- **Non-reply is usually an answer.** A single reminder to a professor mid-term
+  is defensible, because the first email genuinely does get buried. A second is
+  not: at that point silence has been expressed twice and you are arguing with
+  it. That is the line the ceiling encodes.
 - **The reply rate you care about is per-contact quality, not per-send
   persistence.** A specific first sentence about someone's actual research beats
   three generic touches. That is where `SENDER_BIO`, `research_topic` and the
@@ -580,8 +637,13 @@ you read, keep the subject plain, keep the body short, never attach anything to
 a first email, and act on `Hard No` immediately. `skip` and the automatic close
 on `Hard No` exist so a decline is permanent.
 
-The one exception the tool does make is the invite on a `Positive` reply, and
-that is a response to an explicit yes, not a follow-up.
+`skip <id> --not-accepting` is the terminal case: distinct from an ordinary
+close, it also marks the person Excluded in the advisor candidate list so the
+same lab cannot resurface from `discover` next cycle. `advisor.py sync` does the
+same in bulk, pulling `Hard No` and not-accepting outcomes back across.
+
+The invite on a `Positive` reply is not a follow-up: it is a response to an
+explicit yes.
 
 ## Files
 
