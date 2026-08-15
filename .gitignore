@@ -17,6 +17,10 @@ venv/
 profile/*
 !profile/.gitkeep
 
+# cached API responses and the approval audit log: both name real people
+evidence/
+approvals/
+
 # local scratch
 professors.csv
 *.ics

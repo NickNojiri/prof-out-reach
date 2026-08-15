@@ -22,6 +22,7 @@ import argparse
 import csv
 import email
 import email.utils
+import hashlib
 import html
 import imaplib
 import json
@@ -36,6 +37,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import unicodedata
 import zipfile
 import zlib
 from datetime import date, datetime, timedelta, timezone
@@ -92,6 +94,8 @@ DEFAULTS = {
     "SEND_DELAY_SECONDS": "45",
     "SEND_JITTER_SECONDS": "20",
     "DRY_RUN": "0",
+    "REQUIRE_APPROVAL": "1",
+    "APPROVAL_LOG": "approvals/approvals.jsonl",
     # --- meetings ----------------------------------------------------------
     "MEETING_HOURS": "10,11,13,14,15",
     "MEETING_LEAD_DAYS": "3",
@@ -241,7 +245,9 @@ def touch(conn: sqlite3.Connection, prof_id: int, **fields) -> None:
 
 THINK_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.IGNORECASE | re.DOTALL)
 OPEN_THINK_RE = re.compile(r"<think\b[^>]*>.*\Z", re.IGNORECASE | re.DOTALL)
-PLACEHOLDER_RE = re.compile(r"\[[^\]\n]{1,60}\]|\{\{[^}\n]{1,60}\}\}|<[A-Za-z][^>\n]{0,60}>")
+# The angle-bracket arm excludes '@' so a literal address like
+# <a.smith@dept.edu> is not mistaken for a <Name> placeholder.
+PLACEHOLDER_RE = re.compile(r"\[[^\]\n]{1,60}\]|\{\{[^}\n]{1,60}\}\}|<[A-Za-z][^>\n@]{0,60}>")
 
 
 def strip_think(text: str) -> str:
@@ -905,8 +911,12 @@ def validate_draft(subject: str, body: str) -> tuple[bool, str]:
         return False, f"body too long ({words} words, maximum 100)"
     if has_placeholder(body) or has_placeholder(subject):
         return False, "contains a bracket placeholder"
-    if "—" in body or "—" in subject:
-        return False, "contains an em dash"
+    # Em dash and double hyphen are hard failures: both read as machine output.
+    # En dash is NOT, because it is correct in ranges like 2019-2024, so it is
+    # only warned about. Gating on it would reject legitimate citations.
+    for token, label in (("—", "an em dash"), ("--", "a double hyphen")):
+        if token in body or token in subject:
+            return False, f"contains {label}"
     if "!" in body or "!" in subject:
         return False, "contains an exclamation mark"
     if re.search(r"^\s*(dear|hi|hello|greetings)\b", body, re.IGNORECASE):
@@ -915,6 +925,15 @@ def validate_draft(subject: str, body: str) -> tuple[bool, str]:
                  body, re.IGNORECASE):
         return False, "model wrote its own sign-off"
     return True, ""
+
+
+def draft_warnings(subject: str, body: str) -> list[str]:
+    """Things worth a look that must not block the draft."""
+    notes = []
+    if "–" in (subject or "") or "–" in (body or ""):
+        notes.append("en dash present, correct in ranges like 2019-2024, "
+                     "wrong as sentence punctuation")
+    return notes
 
 
 def signature_block() -> str:
@@ -1046,7 +1065,131 @@ def cmd_draft(args: argparse.Namespace) -> int:
               status="Drafted", notes=None)
         drafted += 1
         log(f"  drafted: {subject}")
+        for note in draft_warnings(subject, body):
+            log(f"  note: {note}")
     log(f"draft: {drafted} drafted, {failed} left Pending")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# the approval gate
+#
+# Approval is recorded against a hash of what was approved. Before anything is
+# sent the current draft is re-hashed and compared, so editing a body after
+# approval silently voids it rather than sending unreviewed text.
+# --------------------------------------------------------------------------
+
+def canonical_message(to_addr: str, subject: str, body: str) -> bytes:
+    """The bytes the hash is taken over.
+
+    Deliberately NOT the assembled MIME message. That would fold in the Date
+    header, a fresh Message-ID, base64 line wrapping and transfer encoding, so
+    the hash would differ every time and no approval would ever match. Hash the
+    semantic content instead, normalised so that trailing whitespace and
+    Unicode form cannot cause a spurious mismatch.
+    """
+    def norm(text: str) -> str:
+        text = unicodedata.normalize("NFC", text or "")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        return "\n".join(line.rstrip() for line in text.split("\n")).strip()
+
+    return "\x1e".join([norm(to_addr).lower(), norm(subject), norm(body)]).encode("utf-8")
+
+
+def approval_hash(to_addr: str, subject: str, body: str) -> str:
+    return hashlib.sha256(canonical_message(to_addr, subject, body)).hexdigest()
+
+
+def approval_log_path() -> str:
+    return env("APPROVAL_LOG")
+
+
+def append_approval(entry: dict) -> None:
+    """Append only. Approvals are never rewritten, only superseded."""
+    path = approval_log_path()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def approved_hashes() -> set[str]:
+    """Hashes currently approved: every approve, minus every later revoke."""
+    path = approval_log_path()
+    if not os.path.exists(path):
+        return set()
+    live: set[str] = set()
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            digest = entry.get("sha256")
+            if not digest:
+                continue
+            if entry.get("action") == "revoke":
+                live.discard(digest)
+            elif entry.get("action") == "approve":
+                live.add(digest)
+    return live
+
+
+def is_approved(row: sqlite3.Row) -> bool:
+    if not env_bool("REQUIRE_APPROVAL"):
+        return True
+    digest = approval_hash(row["email"], row["draft_subject"], row["draft_body"])
+    return digest in approved_hashes()
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    conn = db_connect()
+    db_init(conn)
+    query = "SELECT * FROM professors WHERE status = 'Drafted'"
+    params: list = []
+    if args.id:
+        query += " AND id = ?"
+        params.append(args.id)
+    rows = conn.execute(query + " ORDER BY id", params).fetchall()
+    if not rows:
+        log("approve: nothing Drafted")
+        return 0
+    if args.revoke:
+        for row in rows:
+            append_approval({
+                "action": "revoke", "id": row["id"], "email": row["email"],
+                "sha256": approval_hash(row["email"], row["draft_subject"],
+                                        row["draft_body"]),
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            })
+            log(f"approve: revoked [{row['id']}] {row['email']}")
+        return 0
+
+    if not args.id and not args.all:
+        log("approve: pass --id N, or --all to approve every Drafted row. "
+            "Read them with `review` first.")
+        return 1
+    live = approved_hashes()
+    done = 0
+    for row in rows:
+        digest = approval_hash(row["email"], row["draft_subject"], row["draft_body"])
+        if digest in live:
+            log(f"approve: [{row['id']}] {row['email']} already approved")
+            continue
+        append_approval({
+            "action": "approve", "id": row["id"], "email": row["email"],
+            "subject": row["draft_subject"], "sha256": digest,
+            "words": word_count(row["draft_body"]),
+            "by": os.environ.get("USER") or os.environ.get("USERNAME") or "",
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        })
+        done += 1
+        log(f"approve: [{row['id']}] {row['email']} {digest[:12]}")
+    log(f"approve: {done} approved, logged to {approval_log_path()}")
     return 0
 
 
@@ -1152,6 +1295,23 @@ def cmd_send(args: argparse.Namespace) -> int:
         log("send: SMTP_PASSWORD or SENDER_EMAIL missing, refusing to send")
         return 1
     log(f"send: {len(rows)} message(s), cap {cap}{', DRY_RUN' if dry else ''}")
+
+    # The gate lives here, in the same function as the only sendmail call for
+    # cold drafts, rather than in a helper something could route around.
+    if env_bool("REQUIRE_APPROVAL"):
+        live = approved_hashes()
+        gated = []
+        for row in rows:
+            digest = approval_hash(row["email"], row["draft_subject"], row["draft_body"])
+            if digest in live:
+                gated.append(row)
+            else:
+                log(f"send: [{row['id']}] {row['email']} not approved, or edited "
+                    f"since approval. Run `approve --id {row['id']}`.")
+        rows = gated
+        if not rows:
+            log("send: nothing approved. `review`, then `approve --all`.")
+            return 1
 
     server = None if dry else smtp_connect()
     delay, jitter = env_int("SEND_DELAY_SECONDS"), env_int("SEND_JITTER_SECONDS")
@@ -1551,8 +1711,10 @@ def invite_text(prof_name: str, start_utc: datetime) -> str:
 def schedule_meeting(conn: sqlite3.Connection, prof_id: int, inbound_msg=None) -> datetime:
     row = conn.execute("SELECT * FROM professors WHERE id = ?", (prof_id,)).fetchone()
     start = next_free_slot(taken_slots(conn))
-    # Claim the slot before sending so a crash cannot double-book it.
-    touch(conn, prof_id, meeting_at=slot_key(start))
+    # Claim the slot before sending so a crash cannot double-book it. Under
+    # DRY_RUN nothing is claimed: a rehearsal must not consume a real slot.
+    if not env_bool("DRY_RUN"):
+        touch(conn, prof_id, meeting_at=slot_key(start))
 
     ics = build_ics(row["name"], row["email"], start)
     mid = email.utils.make_msgid(domain=sender_address().split("@")[-1] or None)
@@ -1634,10 +1796,15 @@ def cmd_review(args: argparse.Namespace) -> int:
         print(f"subject: {row['draft_subject']}")
         print("-" * 72)
         print(row["draft_body"] or "")
+        for note in draft_warnings(row["draft_subject"] or "", row["draft_body"] or ""):
+            print(f"\nnote: {note}")
         if row["notes"]:
             print(f"\nnotes: {row['notes']}")
+        if env_bool("REQUIRE_APPROVAL"):
+            print(f"\napproval: {'yes' if is_approved(row) else 'not approved'}")
     print("=" * 72)
-    print(f"{len(rows)} draft(s). `send` to send, `skip <id>` to drop one.")
+    print(f"{len(rows)} draft(s). `approve --id N` then `send`, "
+          f"or `skip <id>` to drop one.")
     return 0
 
 
@@ -1765,6 +1932,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_review = sub.add_parser("review", help="print drafts for a human read")
     p_review.add_argument("--id", type=int, help="show one contact by id")
     p_review.set_defaults(func=cmd_review)
+
+    p_appr = sub.add_parser("approve", help="approve drafts for sending (hashed, logged)")
+    p_appr.add_argument("--id", type=int, help="approve one contact by id")
+    p_appr.add_argument("--all", action="store_true", help="approve every Drafted row")
+    p_appr.add_argument("--revoke", action="store_true", help="withdraw approval")
+    p_appr.set_defaults(func=cmd_approve)
 
     p_send = sub.add_parser("send", help="send Drafted mail (manual, rate limited)")
     p_send.add_argument("--limit", type=int, default=None, help="override MAX_SENDS_PER_RUN")

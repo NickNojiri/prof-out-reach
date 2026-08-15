@@ -14,16 +14,30 @@ library.
 ## What it does
 
 ```
-ingest   your resume and papers        -> facts, awaiting review
-facts    you approve the facts once
-import   CSV of contacts               -> Pending
-draft    one model call per contact    -> Drafted     (automatable)
-review   you read the drafts
-send     manual, rate limited          -> Sent
-poll     read inbound, classify intent -> Replied / Closed   (automatable)
-         a Positive reply also books a slot and mails an invite -> Scheduled
-stats    where everything stands
+advisor.py                       finding and verifying who to write to
+  discover   OpenAlex senior authors in a theme -> Discovered
+  enrich     NIH grants, PubMed, name disambiguation
+  checklist  the links a person opens, the checks they must record
+  verify     one human check, with its source URL
+  email      an address a person read off a page, never guessed
+  rank       three piles, not a hundred points
+  promote    Verified candidate -> the outreach table
+
+outreach.py                      writing, approving, sending, following up
+  ingest   your resume and papers        -> facts, awaiting review
+  facts    you approve the facts once
+  import   CSV of contacts               -> Pending
+  draft    one model call per contact    -> Drafted     (automatable)
+  review   you read the drafts
+  approve  hashed, logged, voided by any later edit
+  send     manual, rate limited          -> Sent
+  poll     read inbound, classify intent -> Replied / Closed   (automatable)
+           a Positive reply also books a slot and mails an invite -> Scheduled
+  stats    where everything stands
 ```
+
+`advisor.py` is optional. If you already know who you are writing to, import a
+CSV and skip it.
 
 `run` means **draft + poll**. It never sends. Sending only happens when you type
 `send`, and even then only for rows you have already seen in `review`.
@@ -193,6 +207,139 @@ human still reads every draft before `send`. `GROUNDING_CHECK=0` disables it.
 `profile/` is gitignored. Your resume does not belong in the repository, and
 neither do the facts derived from it, which live in the gitignored database.
 
+## Finding candidates: advisor.py
+
+`advisor.py` is the evidence pipeline in front of the mailer. It answers "who
+should I write to, and what do I actually know about them" using free, keyless
+sources, and it refuses to hand a candidate to `outreach.py` until a person has
+checked the things no API can answer.
+
+```bash
+advisor.py programs --add "Stanford University:Cancer Biology" --cap 2
+advisor.py discover --theme "early detection of pancreatic cancer"
+advisor.py enrich
+advisor.py checklist 7          # prints links, you open four tabs
+advisor.py verify 7 --item lab_website_current --result yes --url https://...
+advisor.py email 7 jsmith@stanford.edu --source https://med.stanford.edu/...
+advisor.py rank --auto          # then rank --set 7:1,12:2
+advisor.py promote --tier 1     # -> Pending, ready for outreach.py draft
+```
+
+### What is fetched and what is not
+
+The split is the whole point of the design. Some of this is structured data;
+some of it is a person reading a web page, and pretending otherwise means the
+tool fabricates verification it never performed.
+
+| Fetched automatically | Source |
+| --- | --- |
+| Recent publications, titles, venues, years, DOIs | OpenAlex |
+| Authorship position and corresponding-author flag | OpenAlex `authorships` |
+| Active NIH funding, award end dates, PI of record | NIH RePORTER v2 |
+| PubMed indexing and PMIDs | NCBI E-utilities |
+| Institution of record | OpenAlex affiliations |
+
+| Checked by a person | Why |
+| --- | --- |
+| Lab website current within ~2 years | No consistent date signal across site templates |
+| Named PhD students on the lab page | Free-text rosters, often images or PDFs |
+| Faculty of an active PhD program | Departmental sites, no common structure |
+| Accepting students this cycle | Usually stated nowhere public |
+| Mentorship signals, alumni placements | Requires judgement |
+| **Email address** | **No free structured source has them** |
+
+Budget five to eight minutes per candidate. For a list of twenty that is a
+couple of hours, spread across the search. `checklist` prints the OpenAlex,
+PubMed, RePORTER and web-search links so the tabs are one click each.
+
+Every `verify` demands a `--url` unless the answer is `unclear`. A check with no
+source is not a check, so the program refuses to record one.
+
+### Names are the hard part
+
+Joining three systems that share no identifier is where this kind of tool
+quietly goes wrong. Surname plus first initial is not enough: Jennifer Smith and
+Jane Smith at one institution collide on it, and attaching the wrong R01 to a
+candidate puts a false statement in an email.
+
+So `enrich` is deliberately strict. Full given names must agree exactly, which
+means "Jenny" and "Jennifer" are treated as different people. Where the check
+cannot be made confidently the candidate is marked **ambiguous and blocked**,
+with the competing institutions named, rather than resolved to a guess. Dropping
+a real grant costs an opportunity. Claiming someone else's is unrecoverable.
+
+Zero RePORTER matches is not ambiguity, it just means no NIH funding was found.
+
+### Never guess an email address
+
+Guessed academic addresses bounce, bounces damage the sending reputation of the
+account, and that degrades delivery of the messages that do reach real inboxes.
+For twenty emails that each matter individually, that trade is not worth making.
+`advisor.py` generates a directory search link and blocks the candidate until an
+address is typed in, with the page it came from recorded.
+
+### Three piles, not a hundred points
+
+`rank` deliberately does not produce a score out of 100. A composite where one
+correlated dimension carries most of the weight, with tier cutoffs a few points
+apart, will flip candidates between tiers on noise. Instead:
+
+- **fit** is a weak ordering hint from topic overlap and senior-author output,
+  shown so the list arrives roughly sorted;
+- **capacity** is computed from funding runway plus a confirmed program seat,
+  because that is what determines whether a lab can actually take a student;
+- **tier** is assigned by a person, into three piles: write to this one,
+  plausible, not this cycle.
+
+`rank --auto` proposes tiers and marks them provisional with a `?` until you
+confirm them. Nothing promotes on an auto tier alone.
+
+### Program caps
+
+Faculty inside one umbrella program talk to each other. Six near-identical
+emails landing in one department reads as a campaign no matter how good each one
+is, and US biomedical admission is mostly umbrella-with-rotations anyway, so the
+program is the unit that matters. `programs --add "Institution:Program" --cap N`
+sets a ceiling and `promote` enforces it.
+
+### Verification goes stale
+
+Checks carry a timestamp. Past `VERIFY_MAX_AGE_DAYS` (default 60) a candidate
+drops out of promotable state until the checks are redone. A grant that ended, a
+page that changed or a lab that filled between September and December is exactly
+the kind of thing that makes an email embarrassing.
+
+### Rate limits and caching
+
+Every response is cached to `CACHE_DIR`, which doubles as the evidence snapshot,
+so a verification can be re-read months later. Requests are throttled per host:
+NIH asks for under one per second, NCBI allows three without a key. `--refresh`
+bypasses the cache.
+
+## Approving before sending
+
+`send` will not touch a draft that has not been approved.
+
+```bash
+outreach.py review
+outreach.py approve --id 7        # or --all
+outreach.py send
+```
+
+Approval appends a line to `approvals/approvals.jsonl` containing a SHA-256 of
+the exact recipient, subject and body. Before sending, the current draft is
+re-hashed and compared, so **editing a draft after approving it silently voids
+the approval** rather than sending unreviewed text. The log is append-only;
+`approve --revoke` adds a withdrawal rather than deleting anything.
+
+The hash is taken over normalised content, not the assembled MIME message. The
+assembled message carries a fresh `Date` and `Message-ID`, base64 wrapping and
+transfer encoding, so hashing it would produce a different digest every time and
+no approval would ever match. Recipient case, trailing whitespace, line endings
+and Unicode normalisation form are all folded out for the same reason.
+
+Set `REQUIRE_APPROVAL=0` to go back to review-then-send with no gate.
+
 ## Commands
 
 | Command | What it does |
@@ -202,7 +349,8 @@ neither do the facts derived from it, which live in the gitignored database.
 | `facts [--owner] [--approve] [--reject] [--delete]` | List facts, or approve/reject/delete by id or `all`. |
 | `import <csv>` | Load contacts as Pending, skipping duplicate addresses. |
 | `draft [--limit N]` | One model call per Pending row, plus a grounding check. Validates, retries once, stores as Drafted. |
-| `review [--id N]` | Print drafts for a human read. |
+| `review [--id N]` | Print drafts for a human read, with approval state. |
+| `approve [--id N] [--all] [--revoke]` | Record approval against a content hash, append-only. |
 | `send [--limit N] [--id N]` | Send Drafted mail. Manual, rate limited, capped. |
 | `skip <id\|email> [--reason]` | Close a contact without sending. |
 | `poll` | Read inbound mail, match it to a contact, classify the intent, invite on Positive. |
@@ -438,13 +586,20 @@ that is a response to an explicit yes, not a follow-up.
 ## Files
 
 ```
-outreach.py              everything
+outreach.py              drafting, approval, sending, inbound, invites
+advisor.py               candidate discovery, evidence, ranking, promotion
 requirements.txt         ollama, icalendar
 .env.example             copy to .env
 professors.example.csv   the CSV shape
-.gitignore               .env, *.db, *.db-wal, *.db-shm, agent.log, profile/
+.gitignore               .env, *.db, agent.log, profile/, evidence/, approvals/
 profile/                 your resume and papers, created by you, never committed
+evidence/cache/          cached API responses, doubling as evidence snapshots
+approvals/               the append-only approval log
 ```
+
+`advisor.py` adds no dependencies. Everything it does is `urllib.request`
+against three free, keyless APIs, and it shares `professors.db` with
+`outreach.py`, so `promote` hands a candidate straight to `draft`.
 
 `.env`, the database, `agent.log` and `profile/` are gitignored. Do not commit
 them: the database holds other people's email addresses and the contents of
@@ -464,6 +619,12 @@ Intent is one of `Positive`, `Soft No`, `Hard No`, `OOO`, `Question`, `Unknown`.
 so re-ingesting is idempotent.
 
 `seen_messages(message_id PRIMARY KEY, seen_at)` is the inbound dedupe log.
+
+`advisor.py` adds `candidates` (discovery, grant state, identity resolution,
+tier, status one of `Discovered`, `Verified`, `Blocked`, `Promoted`,
+`Excluded`), `works`, `grants`, `evidence` (one row per human check, with
+`source_url` and `checked_at`), and `programs` (umbrella programs and their
+contact caps).
 
 It is a plain SQLite file. Read it with `sqlite3 professors.db` whenever the CLI
 does not show you what you want.
